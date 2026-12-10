@@ -1,0 +1,977 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+
+import aiohttp
+import discord
+
+from orchestrator.config import AgentConfig, OrchestratorConfig, load_config
+from orchestrator.protocol import (
+    ChatEntry,
+    build_prompt,
+    extract_mentioned_agents,
+    is_muse_only_message,
+    parse_agent_response,
+    split_discord_message,
+)
+from orchestrator.runners import (
+    ProcessRegistry,
+    RunnerCancelledError,
+    RunnerError,
+    RunnerTimeoutError,
+    run_agent_cli,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+log = logging.getLogger("ai-orchestrator")
+
+
+HELP_TEXT = """**AIチーム会議オーケストレーター コマンド一覧**
+- `!discuss <議題>` … AI全員（Antigravity / Claude Code / Codex）で自動議論を開始（読み取り専用・最大6ターン）
+- `!discuss <回数> <議題>` … ターン上限を指定して議論を開始（例: `!discuss 4 API設計を決めたい`）
+- `!ask @claude <質問>` … 指定したAIだけに質問（複数指定や `@all` も可）
+- `@claude <メッセージ>` / `@all <メッセージ>` … 特定のAI（または全員）を指定して質問
+- `（メンションなしで普通に投稿）` … AI全員（Antigravity → Claude Code → Codex）が1回ずつ順番に自動返答
+- `!memo <内容>` / `// <内容>` … AIに反応させずにメモだけ残す
+- `!work @codex <タスク>` … 指定したAIを**作業モード（ファイル編集可）**で1回実行し、結果を報告
+- `@muse <依頼>` / `!muse <依頼>` … 外部常駐ボット（設定時）へ調査・要約を直接依頼（非同期応答）
+- `!model` … 各AIの使用モデルを確認・一時変更（例: `!model @claude sonnet` / `!model @claude discuss haiku`）
+- `!code` / `!code on` / `!code off` / `!code repo <絶対パス>` … 議論モードの**実コード参照（読み取り専用）**をチャンネル単位で ON/OFF・対象リポジトリ切替
+- `!workspace` / `!workspace <絶対パス>` … 作業モード（`!work`）の作業フォルダを確認・変更
+- `!status` … 各AIの接続状態・CLI検出状況・現在の設定を表示
+- `!stop` … 進行中のAI議論・実行を即座に停止
+- `!help` … このヘルプを表示
+"""
+
+
+class AIOrchestratorBot(discord.Client):
+    def __init__(self, config: OrchestratorConfig) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(intents=intents)
+        self.cfg = config
+        self.registry = ProcessRegistry()
+        self.http_session: aiohttp.ClientSession | None = None
+        self.active_tasks: dict[int, asyncio.Task[None]] = {}
+        self.channel_workspaces: dict[int, Path] = {}
+        self.channel_code_access: dict[int, bool] = {}
+        self.channel_repos: dict[int, Path] = {}
+        muse_agent = self.cfg.agents.get("muse")
+        self._muse_webhook_ids: set[int] = set(muse_agent.webhook_ids) if muse_agent else set()
+        self._muse_bot_names: set[str] = {
+            n.lower()
+            for a in self.cfg.agents.values()
+            if a.runner == "external_bot"
+            for n in a.bot_names
+        }
+        self._skip_muse_webhook_count: dict[int, int] = {}
+        # Multi-channel webhook relay caches
+        self._agent_webhook_channel: dict[str, int] = {}
+        self._agent_avatar_url: dict[str, str | None] = {}
+        self._channel_relay_webhooks: dict[int, discord.Webhook] = {}
+        self._warned_missing_webhook_perm: set[int] = set()
+
+    async def setup_hook(self) -> None:
+        self.http_session = aiohttp.ClientSession()
+
+    async def close(self) -> None:
+        for channel_id, task in list(self.active_tasks.items()):
+            task.cancel()
+            await self.registry.terminate_channel(channel_id)
+        if self.http_session and not self.http_session.closed:
+            await self.http_session.close()
+        await super().close()
+
+    async def on_ready(self) -> None:
+        log.info("Logged in as %s (id=%s)", self.user, self.user.id if self.user else "?")
+        enabled = ", ".join(a.name for a in self.cfg.enabled_agents())
+        log.info("Enabled agents: %s", enabled or "none")
+        log.info("Default workspace: %s", self.cfg.workspace_dir)
+        await self._sync_agent_webhook_metadata()
+        if self._muse_webhook_ids:
+            log.info(
+                "Muse direct webhook auto-reply: enabled (webhook_ids=%s)",
+                sorted(self._muse_webhook_ids),
+            )
+        if self._muse_bot_names:
+            log.info(
+                "Muse resident bot recognition: enabled (bot_names=%s)",
+                sorted(self._muse_bot_names),
+            )
+
+    def _is_muse_bot(self, author: discord.abc.User) -> bool:
+        if not getattr(author, "bot", False):
+            return False
+        if self.user and author.id == self.user.id:
+            return False
+        names = {
+            (getattr(author, "name", "") or "").lower(),
+            (getattr(author, "display_name", "") or "").lower(),
+        }
+        return bool(names & self._muse_bot_names)
+
+    async def _sync_agent_webhook_metadata(self) -> None:
+        """Fetch each configured webhook's channel ID and avatar URL for multi-channel reuse."""
+        if not self.http_session:
+            return
+        for agent in self.cfg.agents.values():
+            if not agent.webhook_url:
+                continue
+            try:
+                wh = discord.Webhook.from_url(agent.webhook_url, session=self.http_session)
+                fetched = await wh.fetch()
+                if fetched.channel_id:
+                    self._agent_webhook_channel[agent.id] = fetched.channel_id
+                self._agent_avatar_url[agent.id] = fetched.avatar.url if fetched.avatar else None
+                log.info(
+                    "Webhook metadata synced for %s (channel_id=%s, avatar=%s)",
+                    agent.name,
+                    fetched.channel_id,
+                    "yes" if fetched.avatar else "default",
+                )
+            except Exception as exc:
+                log.warning("Could not fetch webhook metadata for %s: %s", agent.name, exc)
+
+    async def _get_or_create_channel_webhook(
+        self,
+        parent_channel: discord.abc.Messageable,
+    ) -> discord.Webhook | None:
+        channel_id = getattr(parent_channel, "id", None)
+        if channel_id is None:
+            return None
+
+        cached = self._channel_relay_webhooks.get(channel_id)
+        if cached is not None:
+            return cached
+
+        if not hasattr(parent_channel, "webhooks") or not hasattr(parent_channel, "create_webhook"):
+            return None
+
+        try:
+            existing = await parent_channel.webhooks()
+            for wh in existing:
+                if wh.name == "AI-Team-Relay" and wh.token:
+                    self._channel_relay_webhooks[channel_id] = wh
+                    return wh
+            created = await parent_channel.create_webhook(name="AI-Team-Relay")
+            self._channel_relay_webhooks[channel_id] = created
+            log.info("Created AI-Team-Relay webhook in channel_id=%s", channel_id)
+            return created
+        except discord.Forbidden:
+            if channel_id not in self._warned_missing_webhook_perm:
+                self._warned_missing_webhook_perm.add(channel_id)
+                log.warning(
+                    "Missing Manage Webhooks permission in channel_id=%s; falling back to Bot messages.",
+                    channel_id,
+                )
+            return None
+        except Exception as exc:
+            log.warning("Failed to get/create relay webhook in channel_id=%s: %s", channel_id, exc)
+            return None
+
+    def _is_allowed_channel(self, channel: discord.abc.Messageable) -> bool:
+        if not self.cfg.allowed_channel_ids:
+            return True
+        channel_id = getattr(channel, "id", None)
+        parent_id = getattr(channel, "parent_id", None)
+        return (channel_id in self.cfg.allowed_channel_ids) or (
+            parent_id in self.cfg.allowed_channel_ids
+        )
+
+    def _is_allowed_user(self, user: discord.abc.User) -> bool:
+        if not self.cfg.allowed_user_ids:
+            return True
+        return user.id in self.cfg.allowed_user_ids
+
+    def _get_workspace(self, channel_id: int) -> Path:
+        return self.channel_workspaces.get(channel_id, self.cfg.workspace_dir)
+
+    def _get_code_access(self, channel: discord.abc.Messageable) -> bool:
+        ch_id = getattr(channel, "id", None)
+        parent_id = getattr(channel, "parent_id", None)
+        if ch_id in self.channel_code_access:
+            return self.channel_code_access[ch_id]
+        if parent_id in self.channel_code_access:
+            return self.channel_code_access[parent_id]
+        for cid in (ch_id, parent_id):
+            if cid in self.cfg.channel_settings and self.cfg.channel_settings[cid].code_access is not None:
+                return bool(self.cfg.channel_settings[cid].code_access)
+        return self.cfg.code_access_default
+
+    def _get_discuss_repo(self, channel: discord.abc.Messageable) -> Path | None:
+        ch_id = getattr(channel, "id", None)
+        parent_id = getattr(channel, "parent_id", None)
+        for cid in (ch_id, parent_id):
+            if cid in self.channel_repos:
+                return self.channel_repos[cid]
+        for cid in (ch_id, parent_id):
+            if cid in self.cfg.channel_settings and self.cfg.channel_settings[cid].repo is not None:
+                return self.cfg.channel_settings[cid].repo
+        if self.cfg.default_repo is not None:
+            return self.cfg.default_repo
+        # Fallback to channel workspace only if it is NOT a broad disallowed root
+        ws = self._get_workspace(ch_id) if ch_id is not None else self.cfg.workspace_dir
+        ok, _ = self.cfg.validate_code_repo(ws)
+        return ws if ok else None
+
+    async def _post_as_agent(
+        self,
+        channel: discord.abc.Messageable,
+        agent: AgentConfig,
+        content: str,
+    ) -> None:
+        chunks = split_discord_message(content)
+        if not chunks:
+            chunks = ["（空の応答）"]
+
+        is_thread = isinstance(channel, discord.Thread)
+        parent_channel = channel.parent if is_thread and channel.parent else channel
+        parent_id = getattr(parent_channel, "id", None)
+        thread_kwargs = {"thread": channel} if is_thread else {}
+
+        # Case 1: Target channel matches the agent's configured .env webhook channel
+        configured_ch_id = self._agent_webhook_channel.get(agent.id)
+        if agent.webhook_url and self.http_session and (configured_ch_id is None or configured_ch_id == parent_id):
+            webhook = discord.Webhook.from_url(agent.webhook_url, session=self.http_session)
+            for chunk in chunks:
+                await webhook.send(
+                    content=chunk,
+                    username=agent.name,
+                    wait=True,
+                    **thread_kwargs,
+                )
+            return
+
+        # Case 2: Different channel -> auto-use/create per-channel AI-Team-Relay webhook with same avatar & name
+        relay = await self._get_or_create_channel_webhook(parent_channel)
+        if relay is not None:
+            avatar_url = self._agent_avatar_url.get(agent.id)
+            send_kwargs: dict = {
+                "username": agent.name,
+                "wait": True,
+                **thread_kwargs,
+            }
+            if avatar_url:
+                send_kwargs["avatar_url"] = avatar_url
+
+            for attempt in range(2):
+                try:
+                    for chunk in chunks:
+                        await relay.send(content=chunk, **send_kwargs)
+                    return
+                except discord.NotFound:
+                    # Webhook was deleted externally; clear cache and recreate once
+                    if parent_id is not None:
+                        self._channel_relay_webhooks.pop(parent_id, None)
+                    if attempt == 0:
+                        relay = await self._get_or_create_channel_webhook(parent_channel)
+                        if relay is None:
+                            break
+                        continue
+                    break
+
+        # Fallback: Bot posts directly in the target channel
+        for idx, chunk in enumerate(chunks):
+            prefix = f"**[{agent.name}]**\n" if idx == 0 else ""
+            await channel.send(f"{prefix}{chunk}")
+
+    async def _fetch_history(self, channel: discord.abc.Messageable) -> list[ChatEntry]:
+        entries: list[ChatEntry] = []
+        async for msg in channel.history(limit=self.cfg.history_limit):
+            text = (msg.content or "").strip()
+            if not text:
+                continue
+            # Ignore Bot status/control chatter
+            if self.user and msg.author.id == self.user.id:
+                if text.startswith(("🤔", "🛑", "✅", "ℹ️", "⚠️", "**AIチーム会議")):
+                    continue
+            if text.startswith(("!stop", "!status", "!help", "!workspace", "!model", "!code")):
+                continue
+            speaker = msg.author.display_name
+            entries.append(ChatEntry(speaker=speaker, content=text))
+        entries.reverse()
+        return entries
+
+    def _pick_initial_order(self, preferred_first: AgentConfig | None = None) -> list[AgentConfig]:
+        ordered: list[AgentConfig] = []
+        seen: set[str] = set()
+        if preferred_first and preferred_first.enabled:
+            ordered.append(preferred_first)
+            seen.add(preferred_first.id)
+        for aid in self.cfg.default_order:
+            agent = self.cfg.agents.get(aid)
+            if agent and agent.enabled and agent.id not in seen:
+                ordered.append(agent)
+                seen.add(agent.id)
+        for agent in self.cfg.enabled_agents():
+            if agent.id not in seen:
+                ordered.append(agent)
+                seen.add(agent.id)
+        return ordered
+
+    def _launch_channel_task(self, channel: discord.abc.Messageable, coro) -> None:
+        channel_id = getattr(channel, "id")
+        existing = self.active_tasks.get(channel_id)
+        if existing and not existing.done():
+            asyncio.create_task(
+                channel.send("⚠️ このチャンネルではすでにAIが実行中です。中断したい場合は `!stop` を入力してください。")
+            )
+            coro.close()
+            return
+
+        task = asyncio.create_task(coro)
+        self.active_tasks[channel_id] = task
+
+        def _cleanup(t: asyncio.Task[None]) -> None:
+            if self.active_tasks.get(channel_id) is t:
+                self.active_tasks.pop(channel_id, None)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc:
+                    log.exception("Unhandled error in channel task %s", channel_id, exc_info=exc)
+
+        task.add_done_callback(_cleanup)
+
+    async def _run_discussion(
+        self,
+        channel: discord.abc.Messageable,
+        topic: str,
+        max_turns: int,
+        initial_agents: list[AgentConfig] | None = None,
+    ) -> None:
+        channel_id = getattr(channel, "id")
+        code_access = self._get_code_access(channel)
+        discuss_repo = self._get_discuss_repo(channel) if code_access else None
+        if code_access:
+            if discuss_repo is None:
+                await channel.send(
+                    "⚠️ コード参照が ON ですが、対象リポジトリが未設定または広すぎる親ディレクトリです。\n"
+                    "`!code repo /path/to/your-repo` のように個別リポジトリを指定してください。"
+                )
+                return
+            ok, err_msg = self.cfg.validate_code_repo(discuss_repo)
+            if not ok:
+                await channel.send(f"⚠️ {err_msg}")
+                return
+        workspace = discuss_repo if (code_access and discuss_repo is not None) else self._get_workspace(channel_id)
+        env = self.cfg.build_subprocess_env()
+
+        order = initial_agents or self._pick_initial_order()
+        if not order:
+            await channel.send("⚠️ 有効なAIエージェントがありません。`config.yaml` を確認してください。")
+            return
+
+        history = await self._fetch_history(channel)
+        spoken_ids: set[str] = set()
+        current_agent = order[0]
+
+        for turn in range(1, max_turns + 1):
+            ro_tag = "・コード参照ON" if code_access else ""
+            status_msg = await channel.send(
+                f"🤔 **{current_agent.name}** が考え中...（ターン {turn}/{max_turns}{ro_tag}）"
+            )
+            try:
+                prompt = build_prompt(
+                    agent=current_agent,
+                    all_agents=self.cfg.agents,
+                    history=history,
+                    mode="discuss",
+                    workspace_dir=str(workspace),
+                    turn_index=turn,
+                    max_turns=max_turns,
+                    extra_instruction=f"今回の議題: {topic}" if topic else "",
+                    code_access=code_access,
+                    user_display_name=self.cfg.user_display_name,
+                )
+                result = await run_agent_cli(
+                    agent=current_agent,
+                    prompt=prompt,
+                    mode="discuss",
+                    workspace_dir=workspace,
+                    env=env,
+                    channel_id=channel_id,
+                    registry=self.registry,
+                    code_access=code_access,
+                    base_dir=self.cfg.base_dir,
+                )
+            except RunnerCancelledError:
+                await status_msg.edit(content=f"🛑 {current_agent.name} の実行を停止しました。")
+                return
+            except (RunnerTimeoutError, RunnerError) as err:
+                await status_msg.edit(content=f"⚠️ {err}")
+                return
+            finally:
+                try:
+                    await status_msg.delete()
+                except discord.HTTPException:
+                    pass
+
+            parsed = parse_agent_response(result.output, self.cfg.agents)
+            display_body = parsed.body or result.output or "（応答が空でした）"
+
+            # Add subtle handoff footer for readability
+            footer = ""
+            if parsed.next_agent_id and turn < max_turns:
+                next_a = self.cfg.agents[parsed.next_agent_id]
+                footer = f"\n\n> 👉 次は **{next_a.name}** に引き継ぎます"
+            elif parsed.wait_for_user:
+                footer = "\n\n> 💬 ユーザーの確認待ちです"
+            elif parsed.is_done:
+                footer = "\n\n> ✅ 議論がまとまりました"
+
+            await self._post_as_agent(channel, current_agent, display_body + footer)
+            history.append(ChatEntry(speaker=current_agent.name, content=display_body))
+            spoken_ids.add(current_agent.id)
+
+            if parsed.is_done or parsed.wait_for_user:
+                return
+
+            if turn >= max_turns:
+                await channel.send(
+                    f"ℹ️ 最大ターン数（{max_turns}回）に達したため議論を区切りました。続ける場合は追加指示や `!discuss` を入力してください。"
+                )
+                return
+
+            # Decide next speaker
+            if parsed.next_agent_id and parsed.next_agent_id != current_agent.id:
+                current_agent = self.cfg.agents[parsed.next_agent_id]
+            else:
+                # Pick an agent who hasn't spoken yet, or round-robin
+                unspoken = [a for a in order if a.id not in spoken_ids]
+                if unspoken:
+                    current_agent = unspoken[0]
+                else:
+                    idx = order.index(current_agent) if current_agent in order else -1
+                    current_agent = order[(idx + 1) % len(order)]
+
+    async def _run_single_or_list(
+        self,
+        channel: discord.abc.Messageable,
+        agents: list[AgentConfig],
+        instruction: str,
+        mode: str,
+    ) -> None:
+        channel_id = getattr(channel, "id")
+        code_access = False if mode == "work" else self._get_code_access(channel)
+        if mode == "work":
+            workspace = self._get_workspace(channel_id)
+        elif code_access:
+            discuss_repo = self._get_discuss_repo(channel)
+            if discuss_repo is None:
+                await channel.send(
+                    "⚠️ コード参照が ON ですが、対象リポジトリが未設定または広すぎる親ディレクトリです。\n"
+                    "`!code repo /path/to/your-repo` のように個別リポジトリを指定してください。"
+                )
+                return
+            ok, err_msg = self.cfg.validate_code_repo(discuss_repo)
+            if not ok:
+                await channel.send(f"⚠️ {err_msg}")
+                return
+            workspace = discuss_repo
+        else:
+            workspace = self._get_workspace(channel_id)
+
+        env = self.cfg.build_subprocess_env()
+        history = await self._fetch_history(channel)
+
+        if mode == "work":
+            mode_label = "作業モード"
+        elif code_access:
+            mode_label = "議論・コード参照ON（読取専用）"
+        else:
+            mode_label = "回答生成中"
+        for agent in agents:
+            status_msg = await channel.send(f"🤔 **{agent.name}** が実行中...（{mode_label}）")
+            try:
+                prompt = build_prompt(
+                    agent=agent,
+                    all_agents=self.cfg.agents,
+                    history=history,
+                    mode=mode,
+                    workspace_dir=str(workspace),
+                    turn_index=1,
+                    max_turns=1,
+                    extra_instruction=instruction,
+                    code_access=code_access,
+                    user_display_name=self.cfg.user_display_name,
+                )
+                result = await run_agent_cli(
+                    agent=agent,
+                    prompt=prompt,
+                    mode=mode,
+                    workspace_dir=workspace,
+                    env=env,
+                    channel_id=channel_id,
+                    registry=self.registry,
+                    code_access=code_access,
+                    base_dir=self.cfg.base_dir,
+                )
+            except RunnerCancelledError:
+                await status_msg.edit(content=f"🛑 {agent.name} の実行を停止しました。")
+                return
+            except (RunnerTimeoutError, RunnerError) as err:
+                await status_msg.edit(content=f"⚠️ {err}")
+                return
+            finally:
+                try:
+                    await status_msg.delete()
+                except discord.HTTPException:
+                    pass
+
+            parsed = parse_agent_response(result.output, self.cfg.agents)
+            display_body = parsed.body or result.output or "（応答が空でした）"
+            await self._post_as_agent(channel, agent, display_body)
+            history.append(ChatEntry(speaker=agent.name, content=display_body))
+
+    async def _send_status(self, channel: discord.abc.Messageable) -> None:
+        channel_id = getattr(channel, "id")
+        ws = self._get_workspace(channel_id)
+        code_on = self._get_code_access(channel)
+        discuss_repo = self._get_discuss_repo(channel)
+        running = channel_id in self.active_tasks and not self.active_tasks[channel_id].done()
+
+        lines = [
+            "ℹ️ **AIオーケストレーター 現在のステータス**",
+            f"- 議論モード コード参照（読み取り専用）: **{'ON' if code_on else 'OFF'}**（`!code on` / `!code off`）",
+            f"- 議論モード 対象リポジトリ: `{discuss_repo or '未設定'}`（`!code repo <パス>`）",
+            f"- 作業モード (`!work`) ワークスペース: `{ws}`",
+            f"- 実行中タスク: {'あり（`!stop` で停止可）' if running else 'なし'}",
+            f"- `!discuss` 最大ターン数: `{self.cfg.max_turns}`",
+            f"- メンションなし自動応答: `{self.cfg.auto_reply_without_mention}`（反応させたくない時は `!memo ` または `// `）",
+            "",
+            "**メンバー一覧:**",
+        ]
+        for agent in self.cfg.agents.values():
+            if agent.runner == "external_bot":
+                bot_label = "/".join(agent.bot_names) if agent.bot_names else "外部Bot"
+                cli_state = f"常駐ボット ({bot_label}・非同期ポーリング)"
+            elif agent.runner == "manual":
+                cli_state = "手動 (`!muse`) ＋ 直接Webhook自動応答" if agent.webhook_id else "手動合流 (`!muse`)"
+            elif agent.resolved_binary:
+                cli_state = f"CLI OK (`{agent.resolved_binary}`)"
+            else:
+                cli_state = f"CLI未検出 (`{agent.binary}`)"
+            wh_state = "Webhook OK" if agent.webhook_url else "Webhook未設定（Bot代理投稿）"
+            if agent.enabled:
+                enabled_str = "有効"
+            elif agent.runner == "external_bot":
+                enabled_str = "常駐(外部Bot)"
+            else:
+                enabled_str = "手動"
+            model_info = ""
+            if agent.runner not in ("manual", "external_bot"):
+                dm = agent.model_for("discuss") or "CLIデフォルト"
+                wm = agent.model_for("work") or "CLIデフォルト"
+                de = agent.effort_for("discuss")
+                we = agent.effort_for("work")
+                d_str = f"{dm} (effort={de})" if de else dm
+                w_str = f"{wm} (effort={we})" if we else wm
+                model_info = f" / モデル: 議論=`{d_str}`, 作業=`{w_str}`"
+            lines.append(f"- **{agent.name}** (`@{agent.id}`): {enabled_str} / {cli_state} / {wh_state}{model_info}")
+
+        await channel.send("\n".join(lines))
+
+    async def _handle_model_command(self, channel: discord.abc.Messageable, arg: str) -> None:
+        if not arg:
+            lines = ["ℹ️ **現在のAIモデル設定**（Bot起動中の一時変更。永続化は `config.yaml` を編集）"]
+            for agent in self.cfg.enabled_agents():
+                dm = agent.model_for("discuss") or "CLIデフォルト"
+                wm = agent.model_for("work") or "CLIデフォルト"
+                de = agent.effort_for("discuss") or "デフォルト"
+                we = agent.effort_for("work") or "デフォルト"
+                lines.append(f"- **{agent.name}** (`@{agent.id}`): 議論=`{dm}` (effort:`{de}`) / 作業=`{wm}` (effort:`{we}`)")
+            lines.extend([
+                "",
+                "**変更例:**",
+                "- `!model @claude sonnet`（共通モデル変更）",
+                "- `!model @claude discuss haiku`（議論用のみ変更）",
+                "- `!model @claude work opus`（作業用のみ変更）",
+                "- `!model @claude effort low`（推論の深さ変更）",
+                "- `!model @claude default`（CLIデフォルトに戻す）",
+            ])
+            await channel.send("\n".join(lines))
+            return
+
+        parts = arg.split()
+        agent = self.cfg.find_agent(parts[0])
+        if not agent or not agent.enabled:
+            await channel.send("⚠️ 対象AIを指定してください（例: `!model @claude sonnet` / `@antigravity` / `@codex`）。")
+            return
+
+        if len(parts) < 2:
+            await channel.send("⚠️ 設定したいモデル名を指定してください（例: `!model @claude sonnet` または `!model @claude default`）。")
+            return
+
+        sub = parts[1].lower()
+        if sub in ("default", "reset", "clear"):
+            agent.model = ""
+            agent.discuss_model = ""
+            agent.work_model = ""
+            agent.effort = ""
+            agent.discuss_effort = ""
+            agent.work_effort = ""
+            await channel.send(f"✅ **{agent.name}** のモデル・effort設定をCLIデフォルトに戻しました。")
+            return
+
+        if sub in ("discuss", "work", "effort") and len(parts) >= 3:
+            val = "" if parts[2].lower() in ("default", "reset", "clear") else parts[2]
+            if sub == "discuss":
+                agent.discuss_model = val
+                await channel.send(f"✅ **{agent.name}** の議論用モデルを `{val or 'CLIデフォルト'}` に変更しました。")
+            elif sub == "work":
+                agent.work_model = val
+                await channel.send(f"✅ **{agent.name}** の作業用モデルを `{val or 'CLIデフォルト'}` に変更しました。")
+            else:
+                agent.effort = val
+                agent.discuss_effort = ""
+                agent.work_effort = ""
+                await channel.send(f"✅ **{agent.name}** の effort を `{val or 'デフォルト'}` に変更しました。")
+            return
+
+        agent.model = parts[1]
+        agent.discuss_model = ""
+        agent.work_model = ""
+        await channel.send(f"✅ **{agent.name}** の使用モデルを `{parts[1]}` に変更しました。")
+
+    async def _handle_code_command(self, channel: discord.abc.Messageable, arg: str) -> None:
+        channel_id = getattr(channel, "id")
+        code_on = self._get_code_access(channel)
+        repo = self._get_discuss_repo(channel)
+
+        if not arg or arg.lower() == "status":
+            await channel.send(
+                "ℹ️ **議論モード 実コード参照（読み取り専用）設定**\n"
+                f"- 現在の状態: **{'ON' if code_on else 'OFF'}**\n"
+                f"- 対象リポジトリ: `{repo or '未設定'}`\n"
+                "- 切替コマンド: `!code on` / `!code off` / `!code repo <絶対パス>`\n"
+                "（※ 永続設定は `config.yaml` の `channel_settings` / `code_access_default` / `default_repo` で設定できます）"
+            )
+            return
+
+        parts = arg.split(maxsplit=1)
+        sub = parts[0].lower()
+
+        if sub == "on":
+            target_repo = self._get_discuss_repo(channel)
+            if target_repo is None:
+                await channel.send(
+                    "⚠️ 対象リポジトリが未設定または広すぎる親ディレクトリです。\n"
+                    "先に `!code repo /path/to/your-repo` のように個別リポジトリを指定してください。"
+                )
+                return
+            ok, err = self.cfg.validate_code_repo(target_repo)
+            if not ok:
+                await channel.send(f"⚠️ {err}")
+                return
+            self.channel_code_access[channel_id] = True
+            await channel.send(
+                f"✅ このチャンネルの議論モード実コード参照（読み取り専用）を **ON** にしました。\n"
+                f"- 対象リポジトリ: `{target_repo}`\n"
+                "- 書き込み・`git checkout`・`.env`/秘密鍵読み取りはCLI設定・フックで技術的に遮断されます。"
+            )
+            return
+
+        if sub == "off":
+            self.channel_code_access[channel_id] = False
+            await channel.send(
+                "✅ このチャンネルの議論モード実コード参照を **OFF** にしました（軽量・省トークンモード）。"
+            )
+            return
+
+        if sub == "repo":
+            if len(parts) < 2 or not parts[1].strip():
+                await channel.send("ℹ️ 使い方: `!code repo <対象リポジトリの絶対パス>`")
+                return
+            candidate = Path(parts[1].strip()).expanduser().resolve()
+            ok, err = self.cfg.validate_code_repo(candidate)
+            if not ok:
+                await channel.send(f"⚠️ {err}")
+                return
+            self.channel_repos[channel_id] = candidate
+            await channel.send(
+                f"✅ このチャンネルの議論用対象リポジトリを変更しました: `{candidate}`\n"
+                f"（現在のコード参照: **{'ON' if self._get_code_access(channel) else 'OFF'}** — 有効にするには `!code on`）"
+            )
+            return
+
+        await channel.send(
+            "ℹ️ 使い方: `!code`（状態確認） / `!code on` / `!code off` / `!code repo <絶対パス>`"
+        )
+
+    async def _handle_muse_bot_message(
+        self,
+        channel: discord.abc.Messageable,
+        content: str,
+    ) -> None:
+        """Handle messages posted by configured external resident bots only when they explicitly invoke our AIs."""
+        if content.startswith("!discuss"):
+            rest = content[len("!discuss") :].strip()
+            max_turns = self.cfg.max_turns
+            topic = rest
+            parts = rest.split(maxsplit=1)
+            if parts and parts[0].isdigit():
+                max_turns = max(1, min(20, int(parts[0])))
+                topic = parts[1].strip() if len(parts) > 1 else ""
+            mentioned = extract_mentioned_agents(topic, self.cfg.agents)
+            initial = self._pick_initial_order(mentioned[0]) if mentioned else None
+            self._launch_channel_task(
+                channel,
+                self._run_discussion(
+                    channel,
+                    topic=topic or "直前の外部常駐ボットからの投稿について議論してください。",
+                    max_turns=max_turns,
+                    initial_agents=initial,
+                ),
+            )
+            return
+
+        mentioned = extract_mentioned_agents(content, self.cfg.agents)
+        if mentioned:
+            self._launch_channel_task(
+                channel,
+                self._run_single_or_list(
+                    channel,
+                    mentioned,
+                    instruction=(
+                        "直前の外部常駐ボットからの発言に対して返答してください。"
+                        "新たな依頼がない限り、ループ防止のため返答に外部ボットへのメンション（`@muse` や `!muse` 等）を付けないでください。"
+                    ),
+                    mode="discuss",
+                ),
+            )
+
+    async def _handle_muse_webhook_message(
+        self,
+        channel: discord.abc.Messageable,
+        content: str,
+    ) -> None:
+        if "Webhook疎通テストOK" in content:
+            return
+
+        if content.startswith("!discuss"):
+            rest = content[len("!discuss") :].strip()
+            max_turns = self.cfg.max_turns
+            topic = rest
+            parts = rest.split(maxsplit=1)
+            if parts and parts[0].isdigit():
+                max_turns = max(1, min(20, int(parts[0])))
+                topic = parts[1].strip() if len(parts) > 1 else ""
+            mentioned = extract_mentioned_agents(topic, self.cfg.agents)
+            initial = self._pick_initial_order(mentioned[0]) if mentioned else None
+            self._launch_channel_task(
+                channel,
+                self._run_discussion(
+                    channel,
+                    topic=topic or "直前の Muse からの投稿について議論してください。",
+                    max_turns=max_turns,
+                    initial_agents=initial,
+                ),
+            )
+            return
+
+        mentioned = extract_mentioned_agents(content, self.cfg.agents)
+        if mentioned:
+            self._launch_channel_task(
+                channel,
+                self._run_single_or_list(
+                    channel,
+                    mentioned,
+                    instruction="直前の Muse からの直接投稿に対して意見を返してください。",
+                    mode="discuss",
+                ),
+            )
+            return
+
+        # No explicit @mention: start a read-only discussion among the enabled AIs
+        self._launch_channel_task(
+            channel,
+            self._run_discussion(
+                channel,
+                topic="直前の Muse からの投稿を踏まえ、他のAIメンバーで意見交換・提案をしてください。",
+                max_turns=self.cfg.max_turns,
+            ),
+        )
+
+    async def on_message(self, message: discord.Message) -> None:
+        if not self._is_allowed_channel(message.channel):
+            return
+
+        content = (message.content or "").strip()
+        if not content:
+            return
+
+        channel = message.channel
+        channel_id = channel.id
+
+        # Allow direct webhook posts ONLY from Muse's webhook(s) (all other bots/webhooks are ignored)
+        if message.webhook_id is not None:
+            if message.webhook_id in self._muse_webhook_ids:
+                pending_skip = self._skip_muse_webhook_count.get(channel_id, 0)
+                if pending_skip > 0:
+                    self._skip_muse_webhook_count[channel_id] = pending_skip - 1
+                    return
+                await self._handle_muse_webhook_message(channel, content)
+            return
+
+        if message.author.bot:
+            if self._is_muse_bot(message.author):
+                await self._handle_muse_bot_message(channel, content)
+            return
+        if not self._is_allowed_user(message.author):
+            return
+
+        if content == "!help":
+            await channel.send(HELP_TEXT)
+            return
+
+        if content == "!status":
+            await self._send_status(channel)
+            return
+
+        if content == "!stop":
+            task = self.active_tasks.get(channel_id)
+            killed = await self.registry.terminate_channel(channel_id)
+            if task and not task.done():
+                task.cancel()
+                await channel.send(f"🛑 進行中の議論・実行を停止しました（終了プロセス数: {killed}）。")
+            else:
+                await channel.send("ℹ️ 現在実行中のAIタスクはありません。")
+            return
+
+        if content.startswith("!model"):
+            await self._handle_model_command(channel, content[len("!model") :].strip())
+            return
+
+        if content.startswith("!code"):
+            await self._handle_code_command(channel, content[len("!code") :].strip())
+            return
+
+        if content.startswith("!workspace"):
+            arg = content[len("!workspace") :].strip()
+            if not arg:
+                await channel.send(f"ℹ️ 現在の作業モード (`!work`) ワークスペース: `{self._get_workspace(channel_id)}`")
+                return
+            candidate = Path(arg).expanduser().resolve()
+            if not candidate.is_dir():
+                await channel.send(f"⚠️ 指定されたディレクトリが見つかりません: `{candidate}`")
+                return
+            self.channel_workspaces[channel_id] = candidate
+            ok_repo, _ = self.cfg.validate_code_repo(candidate)
+            if ok_repo:
+                self.channel_repos[channel_id] = candidate
+                await channel.send(
+                    f"✅ ワークスペースおよび議論用対象リポジトリを変更しました: `{candidate}`"
+                )
+            else:
+                await channel.send(
+                    f"✅ 作業モード (`!work`) のワークスペースを変更しました: `{candidate}`\n"
+                    f"（議論モードの対象リポジトリは広すぎる親フォルダを避けるため `{self._get_discuss_repo(channel)}` のまま維持します）"
+                )
+            return
+
+        # Note: external resident bots (such as Muse) monitor their own @mention / !trigger directly,
+        # so we do NOT spoof-repost via webhook. If another AI is also mentioned in the
+        # same message, the normal mention handler below still triggers them.
+
+        if content.startswith("!discuss"):
+            rest = content[len("!discuss") :].strip()
+            max_turns = self.cfg.max_turns
+            topic = rest
+            parts = rest.split(maxsplit=1)
+            if parts and parts[0].isdigit():
+                max_turns = max(1, min(20, int(parts[0])))
+                topic = parts[1].strip() if len(parts) > 1 else ""
+            if not topic:
+                await channel.send("ℹ️ 使い方: `!discuss <議題>` または `!discuss <回数> <議題>`")
+                return
+            mentioned = extract_mentioned_agents(topic, self.cfg.agents)
+            initial = self._pick_initial_order(mentioned[0]) if mentioned else None
+            self._launch_channel_task(
+                channel,
+                self._run_discussion(channel, topic=topic, max_turns=max_turns, initial_agents=initial),
+            )
+            return
+
+        if content.startswith("!work"):
+            rest = content[len("!work") :].strip()
+            mentioned = extract_mentioned_agents(rest, self.cfg.agents)
+            if len(mentioned) != 1:
+                await channel.send(
+                    "⚠️ `!work` はファイル競合を防ぐため、担当AIを**1人だけ**指定してください。\n"
+                    "例: `!work @codex ユニットテストを追加して実行して`"
+                )
+                return
+            self._launch_channel_task(
+                channel,
+                self._run_single_or_list(
+                    channel,
+                    [mentioned[0]],
+                    instruction=rest,
+                    mode="work",
+                ),
+            )
+            return
+
+        if content.startswith("!ask"):
+            rest = content[len("!ask") :].strip()
+            mentioned = extract_mentioned_agents(rest, self.cfg.agents)
+            if not mentioned:
+                mentioned = self._pick_initial_order()
+            self._launch_channel_task(
+                channel,
+                self._run_single_or_list(channel, mentioned, instruction=rest, mode="discuss"),
+            )
+            return
+
+        # Natural mention without command prefix: e.g. "@claude この仕様どう思う？" or "@all おはよう"
+        mentioned = extract_mentioned_agents(content, self.cfg.agents)
+        if mentioned:
+            self._launch_channel_task(
+                channel,
+                self._run_single_or_list(channel, mentioned, instruction=content, mode="discuss"),
+            )
+            return
+
+        # Skip silent memo/note messages, unknown !commands, and Muse-only requests
+        if content.startswith(("!memo", "!note", "//", "!")):
+            return
+        if is_muse_only_message(content, self.cfg.agents):
+            return
+
+        # Plain message without @mention: auto-reply based on config.yaml setting
+        mode_setting = self.cfg.auto_reply_without_mention
+        if mode_setting == "discuss":
+            self._launch_channel_task(
+                channel,
+                self._run_discussion(channel, topic=content, max_turns=self.cfg.max_turns),
+            )
+        elif mode_setting in ("all_once", "on", "true", "all"):
+            order = self._pick_initial_order()
+            if order:
+                self._launch_channel_task(
+                    channel,
+                    self._run_single_or_list(channel, order, instruction=content, mode="discuss"),
+                )
+
+
+def main() -> None:
+    try:
+        cfg = load_config()
+    except FileNotFoundError as exc:
+        raise SystemExit(f"エラー: {exc}") from exc
+    if not cfg.bot_token or cfg.bot_token == "your_discord_bot_token_here":
+        raise SystemExit(
+            "エラー: `.env` に有効な DISCORD_BOT_TOKEN を設定してください。\n"
+            "まず `cp .env.example .env` を実行し、値を記入してください。"
+        )
+    bot = AIOrchestratorBot(cfg)
+    bot.run(cfg.bot_token)
+
+
+if __name__ == "__main__":
+    main()

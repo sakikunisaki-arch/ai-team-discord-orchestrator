@@ -1,0 +1,109 @@
+# AIチーム会議・協業オーケストレーター設定テンプレート
+# 使い方: cp config.example.yaml config.yaml を実行し、自分の環境に合わせて編集してください。
+# （config.yaml は .gitignore に登録されており、GitHubには公開されません）
+
+orchestrator:
+  # プロンプト内であなたをどう呼ぶか（例: "ユーザー" / あなたのハンドルネーム）
+  user_display_name: "ユーザー"
+  # !discuss でAI同士が自動で会話を繋ぐ最大ターン数（無限ループ・コスト暴走防止）
+  max_turns: 6
+  # AIに渡す直近のDiscord会話ログ件数
+  history_limit: 20
+  # CLI実行のデフォルトタイムアウト（秒）
+  default_timeout_seconds: 180
+  # 議論開始時に最初に発言するデフォルト順序
+  default_order:
+    - antigravity
+    - claude
+    - codex
+  # ユーザーがメンションなしで通常発言したときの動作:
+  #   "all_once" = 有効なAI全員が1回ずつ順番に返答
+  #   "discuss"  = !discuss 同様に最大 max_turns まで自動議論
+  #   "off"      = メンションまたはコマンドがあるときのみ反応
+  auto_reply_without_mention: "all_once"
+  # 議論モード時の実コード参照（読み取り専用）のデフォルト ON/OFF（応答時間・利用枠節約のためデフォルト false）
+  code_access_default: false
+  # コード参照 ON 時のデフォルト対象リポジトリ（親ディレクトリではなく個別リポジトリの絶対パスを指定）
+  default_repo: ""
+  # コード参照の cwd として広すぎる親ディレクトリを指定しないためのガード一覧
+  disallowed_broad_roots:
+    - "~/Desktop"
+    - "~/Documents"
+  # チャンネル単位の個別設定（チャンネルIDごとに code_access と repo を固定可能）
+  # channel_settings:
+  #   "123456789012345678":
+  #     code_access: true
+  #     repo: "/path/to/your-repo"
+  channel_settings: {}
+
+# 非対話シェルで見落とされやすいPATHを自動補完（ワイルドカード可）
+extra_paths:
+  - ~/.local/bin
+  - /opt/homebrew/bin
+  - /usr/local/bin
+  - ~/.nvm/versions/node/*/bin
+
+agents:
+  antigravity:
+    name: "Antigravity"
+    enabled: true
+    runner: "agy"
+    binary: "agy"
+    webhook_env: "WEBHOOK_ANTIGRAVITY"
+    aliases: ["antigravity", "agy", "アンチグラビティ"]
+    role: "アーキテクチャ設計・全体方針の整理・タスク統合を担当するテックリード"
+    timeout_seconds: 180
+    # モデル設定（空欄でCLIデフォルト。候補一覧は `agy models` で確認）
+    model: ""
+    discuss_model: ""
+    work_model: ""
+    effort: ""
+    discuss_effort: ""
+    work_effort: ""
+
+  claude:
+    name: "Claude Code"
+    enabled: true
+    runner: "claude"
+    binary: "claude"
+    webhook_env: "WEBHOOK_CLAUDE"
+    aliases: ["claude", "claudecode", "claude-code", "クロード"]
+    role: "詳細なコード設計・エッジケースの検証・コードレビューと品質担保を担当するシニアエンジニア"
+    timeout_seconds: 180
+    # モデル設定（空欄でCLIデフォルト。例: "haiku", "sonnet", "opus"）
+    model: ""
+    discuss_model: ""
+    work_model: ""
+    effort: ""
+    discuss_effort: ""
+    work_effort: ""
+
+  codex:
+    name: "Codex"
+    enabled: true
+    runner: "codex"
+    binary: "codex"
+    webhook_env: "WEBHOOK_CODEX"
+    aliases: ["codex", "コーデックス"]
+    role: "具体的な実装・テスト作成・検証コマンドの実行を得意とする実装スペシャリスト"
+    timeout_seconds: 180
+    # モデル設定（空欄でCLIデフォルト。effort例: "low", "medium", "high"）
+    model: ""
+    discuss_model: ""
+    work_model: ""
+    effort: ""
+    discuss_effort: ""
+    work_effort: ""
+
+  # 任意: 別プロセスの外部常駐Discordボット（例: ポーリング型の調査Botなど）をチームに組み込む場合の設定例
+  # 使わない場合はこのブロックを削除しても問題ありません
+  muse:
+    name: "Muse"
+    enabled: false
+    runner: "external_bot"
+    bot_names: ["Muse_connect"]
+    binary: ""
+    webhook_env: "WEBHOOK_MUSE"
+    aliases: ["muse", "ミューズ"]
+    role: "調査（Web検索・出典付き）・議論の要約・記録整理を担当する非同期常駐メンバー"
+    timeout_seconds: 180

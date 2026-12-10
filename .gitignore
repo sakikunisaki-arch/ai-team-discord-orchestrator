@@ -1,0 +1,11 @@
+# Secrets & personal configuration
+.env
+config.yaml
+
+# Runtime & build artifacts
+.venv/
+.runtime_guards/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
