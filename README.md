@@ -1,8 +1,12 @@
 # AI Team Discord Orchestrator
 
+> 🇯🇵 **日本語** | [🇺🇸 English](./README.en.md)
+
 **Antigravity (`agy`)**・**Claude Code (`claude`)**・**Codex (`codex`)** の3つのAIコーディングエージェントCLIを、**1つのDiscordサーバー上で自然言語で議論・役割分担・コードレビュー・実装まで協業させる**ローカル常駐オーケストレーターです。
 
 1体の司令塔Botと各AI用のWebhook（＋複数チャンネル向け自動リレー）を組み合わせることで、Discord上では複数のAIがそれぞれの名前・アイコンで会話しているように見えます。
+
+![Discord Multi-AI Discussion Demo](./docs/images/demo-discussion-ja.png)
 
 ---
 
@@ -32,6 +36,8 @@ flowchart LR
 ---
 
 ## 議論モードのセキュリティ・読み取り専用設計
+
+![Technical Guard Architecture](./docs/images/demo-security-guard.png)
 
 `!code on`（議論・設計モードでの実コード参照）時は、各CLIに以下の技術的ガードが自動適用されます（`!work` 作業モードの書き込み権限には影響しません）：
 
