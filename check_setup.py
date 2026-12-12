@@ -16,6 +16,9 @@ async def test_webhooks() -> int:
     failures = 0
     async with aiohttp.ClientSession() as session:
         for agent in cfg.agents.values():
+            if agent.runner == "external_bot":
+                print(f"[SKIP] {agent.name}: 外部常駐ボットのためWebhook不要")
+                continue
             if not agent.webhook_url:
                 print(f"[SKIP] {agent.name}: {agent.webhook_env} 未設定")
                 continue
@@ -83,7 +86,10 @@ def check_local() -> int:
             cli_msg = f"未検出 ({agent.binary})"
             if agent.enabled:
                 errors += 1
-        wh_msg = "設定済み" if agent.webhook_url and "discord.com/api/webhooks/" in agent.webhook_url and "..." not in agent.webhook_url else "未設定"
+        if agent.runner == "external_bot":
+            wh_msg = "不要（外部Bot直接投稿）"
+        else:
+            wh_msg = "設定済み" if agent.webhook_url and "discord.com/api/webhooks/" in agent.webhook_url and "..." not in agent.webhook_url else "未設定"
         if agent.enabled:
             status = "有効"
         elif agent.runner == "external_bot":

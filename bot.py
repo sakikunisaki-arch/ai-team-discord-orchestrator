@@ -62,7 +62,11 @@ class AIOrchestratorBot(discord.Client):
         self.channel_code_access: dict[int, bool] = {}
         self.channel_repos: dict[int, Path] = {}
         muse_agent = self.cfg.agents.get("muse")
-        self._muse_webhook_ids: set[int] = set(muse_agent.webhook_ids) if muse_agent else set()
+        self._muse_webhook_ids: set[int] = (
+            set(muse_agent.webhook_ids)
+            if muse_agent and muse_agent.runner != "external_bot"
+            else set()
+        )
         self._muse_bot_names: set[str] = {
             n.lower()
             for a in self.cfg.agents.values()
@@ -120,7 +124,7 @@ class AIOrchestratorBot(discord.Client):
         if not self.http_session:
             return
         for agent in self.cfg.agents.values():
-            if not agent.webhook_url:
+            if agent.runner == "external_bot" or not agent.webhook_url:
                 continue
             try:
                 wh = discord.Webhook.from_url(agent.webhook_url, session=self.http_session)
@@ -556,7 +560,10 @@ class AIOrchestratorBot(discord.Client):
                 cli_state = f"CLI OK (`{agent.resolved_binary}`)"
             else:
                 cli_state = f"CLI未検出 (`{agent.binary}`)"
-            wh_state = "Webhook OK" if agent.webhook_url else "Webhook未設定（Bot代理投稿）"
+            if agent.runner == "external_bot":
+                wh_state = "Webhook不要（外部Bot直接投稿）"
+            else:
+                wh_state = "Webhook OK" if agent.webhook_url else "Webhook未設定（Bot代理投稿）"
             if agent.enabled:
                 enabled_str = "有効"
             elif agent.runner == "external_bot":

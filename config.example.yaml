@@ -103,7 +103,7 @@ agents:
     runner: "external_bot"
     bot_names: ["Muse_connect"]
     binary: ""
-    webhook_env: "WEBHOOK_MUSE"
+    webhook_env: ""
     aliases: ["muse", "ミューズ"]
     role: "調査（Web検索・出典付き）・議論の要約・記録整理を担当する非同期常駐メンバー"
     timeout_seconds: 180
