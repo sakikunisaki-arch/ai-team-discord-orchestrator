@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from orchestrator.config import AgentConfig
 
@@ -15,6 +15,45 @@ TECH_LEAD_ACTION_RE = re.compile(
     r"(?:にして|にする|お願い|変更|交代|任せ|担当|割り当て|割当|指名|決める|決定|で(?:いい|よい|OK|おねがい|進めて|いく)?|set|assign|change|[:：])",
     re.IGNORECASE,
 )
+SKIP_KEYWORD_RE = re.compile(
+    r"(?:スキップ|お休み|休止|停止|外して|抜いて|応答でき(?:ない|ません)|使用量(?:を)?使い切|利用枠(?:を)?使い切|上限に達|クォータ切れ|skip|pause)",
+    re.IGNORECASE,
+)
+RESUME_KEYWORD_RE = re.compile(
+    r"(?:復帰|再開|スキップ解除|戻して|resume|unskip)",
+    re.IGNORECASE,
+)
+DISCUSS_TURNS_RE = re.compile(
+    r"(?:(\d{1,2})\s*(?:ターン|往復)[^\n。]{0,12}議論|議論[^\n。]{0,12}(\d{1,2})\s*(?:ターン|往復))",
+    re.IGNORECASE,
+)
+DISCUSS_REQUEST_RE = re.compile(
+    r"議論(?:して|してみて|しよう|をお願い|を始め|を進め|ください)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class ControlDirectives:
+    tech_lead: AgentConfig | None = None
+    skip_agents: list[AgentConfig] = field(default_factory=list)
+    resume_agents: list[AgentConfig] = field(default_factory=list)
+    remaining_text: str = ""
+
+
+def _find_agents_in_line(line: str, agents: dict[str, AgentConfig]) -> list[AgentConfig]:
+    mentioned = extract_mentioned_agents(line, agents)
+    if mentioned:
+        return mentioned
+    lower = line.lower()
+    matched: list[AgentConfig] = []
+    for agent in agents.values():
+        if not agent.enabled:
+            continue
+        candidates = [agent.id.lower(), agent.name.lower(), *(a.lower() for a in agent.aliases)]
+        if any(c and c in lower for c in candidates):
+            matched.append(agent)
+    return matched
 
 
 def _effective_role(member: AgentConfig, tech_lead_id: str | None) -> str:
@@ -31,27 +70,76 @@ def _effective_role(member: AgentConfig, tech_lead_id: str | None) -> str:
 
 
 def detect_tech_lead_change(text: str, agents: dict[str, AgentConfig]) -> AgentConfig | None:
-    """Detect natural-language Tech Lead assignment (e.g. 'テックリードを@claudeにして')."""
-    if not text or not TECH_LEAD_KEYWORD_RE.search(text):
+    """Detect natural-language Tech Lead assignment line-by-line (e.g. 'テックリードを@claudeにして')."""
+    if not text:
         return None
-    if not TECH_LEAD_ACTION_RE.search(text):
-        return None
-
-    mentioned = extract_mentioned_agents(text, agents)
-    if len(mentioned) == 1:
-        return mentioned[0]
-    if len(mentioned) > 1:
-        return None
-
-    lower = text.lower()
-    matched: list[AgentConfig] = []
-    for agent in agents.values():
-        if not agent.enabled:
+    for line in text.splitlines():
+        if not TECH_LEAD_KEYWORD_RE.search(line) or not TECH_LEAD_ACTION_RE.search(line):
             continue
-        candidates = [agent.id.lower(), agent.name.lower(), *(a.lower() for a in agent.aliases)]
-        if any(c and c in lower for c in candidates):
-            matched.append(agent)
-    return matched[0] if len(matched) == 1 else None
+        found = _find_agents_in_line(line, agents)
+        if len(found) == 1:
+            return found[0]
+    return None
+
+
+def extract_control_directives(text: str, agents: dict[str, AgentConfig]) -> ControlDirectives:
+    """Extract per-line natural-language Tech Lead / skip / resume directives and return remaining body."""
+    directives = ControlDirectives()
+    if not text:
+        return directives
+
+    kept_lines: list[str] = []
+    skip_seen: set[str] = set()
+    resume_seen: set[str] = set()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            kept_lines.append(line)
+            continue
+
+        if TECH_LEAD_KEYWORD_RE.search(stripped) and TECH_LEAD_ACTION_RE.search(stripped):
+            found = _find_agents_in_line(stripped, agents)
+            if len(found) == 1:
+                directives.tech_lead = found[0]
+                continue
+
+        if SKIP_KEYWORD_RE.search(stripped) and not RESUME_KEYWORD_RE.search(stripped):
+            found = _find_agents_in_line(stripped, agents)
+            if found:
+                for ag in found:
+                    if ag.id not in skip_seen:
+                        skip_seen.add(ag.id)
+                        directives.skip_agents.append(ag)
+                continue
+
+        if RESUME_KEYWORD_RE.search(stripped):
+            found = _find_agents_in_line(stripped, agents)
+            if found:
+                for ag in found:
+                    if ag.id not in resume_seen:
+                        resume_seen.add(ag.id)
+                        directives.resume_agents.append(ag)
+                continue
+
+        kept_lines.append(line)
+
+    directives.remaining_text = "\n".join(kept_lines).strip()
+    return directives
+
+
+def detect_discussion_turns(text: str, default_turns: int) -> int | None:
+    """Detect natural-language multi-turn discussion requests (e.g. 'まずは10ターン議論してみてください')."""
+    if not text:
+        return None
+    m = DISCUSS_TURNS_RE.search(text)
+    if m:
+        raw_num = m.group(1) or m.group(2)
+        if raw_num and raw_num.isdigit():
+            return max(1, min(20, int(raw_num)))
+    if DISCUSS_REQUEST_RE.search(text):
+        return default_turns
+    return None
 
 
 def match_single_agent_reply(text: str, agents: dict[str, AgentConfig]) -> AgentConfig | None:

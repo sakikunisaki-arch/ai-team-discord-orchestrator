@@ -11,7 +11,9 @@ from orchestrator.config import AgentConfig, OrchestratorConfig, load_config
 from orchestrator.protocol import (
     ChatEntry,
     build_prompt,
+    detect_discussion_turns,
     detect_tech_lead_change,
+    extract_control_directives,
     extract_mentioned_agents,
     is_muse_only_message,
     match_single_agent_reply,
@@ -442,8 +444,12 @@ class AIOrchestratorBot(discord.Client):
         history = await self._fetch_history(channel)
         spoken_ids: set[str] = set()
         current_agent = order[0]
+        completed_turns = 0
+        attempts = 0
+        max_attempts = max_turns + len(order) + 3
 
-        for turn in range(1, max_turns + 1):
+        while completed_turns < max_turns and attempts < max_attempts:
+            attempts += 1
             active_order = [a for a in order if not self.state.is_skipped(a.id)]
             if not active_order:
                 await channel.send("⚠️ 応答可能なAIがいなくなったため議論を終了しました（復帰は `!resume all`）。")
@@ -452,6 +458,7 @@ class AIOrchestratorBot(discord.Client):
                 unspoken = [a for a in active_order if a.id not in spoken_ids]
                 current_agent = unspoken[0] if unspoken else active_order[0]
 
+            turn = completed_turns + 1
             tech_lead_id = self._get_tech_lead_id(channel)
             ro_tag = "・コード参照ON" if code_access else ""
             lead_tag = "・テックリード" if tech_lead_id == current_agent.id else ""
@@ -515,6 +522,7 @@ class AIOrchestratorBot(discord.Client):
                 except discord.HTTPException:
                     pass
 
+            completed_turns += 1
             parsed = parse_agent_response(result.output, self.cfg.agents)
             display_body = parsed.body or result.output or "（応答が空でした）"
 
@@ -522,8 +530,11 @@ class AIOrchestratorBot(discord.Client):
             if next_target_id and self.state.is_skipped(next_target_id):
                 next_target_id = None
 
+            active_order = [a for a in order if not self.state.is_skipped(a.id)]
+            single_survivor = len(active_order) <= 1
+
             footer = ""
-            if next_target_id and turn < max_turns:
+            if not single_survivor and next_target_id and completed_turns < max_turns:
                 next_a = self.cfg.agents[next_target_id]
                 footer = f"\n\n> 👉 次は **{next_a.name}** に引き継ぎます"
             elif parsed.wait_for_user:
@@ -535,18 +546,15 @@ class AIOrchestratorBot(discord.Client):
             history.append(ChatEntry(speaker=current_agent.name, content=display_body))
             spoken_ids.add(current_agent.id)
 
-            if parsed.is_done or parsed.wait_for_user:
+            if parsed.is_done or parsed.wait_for_user or single_survivor:
                 return
 
-            if turn >= max_turns:
+            if completed_turns >= max_turns:
                 await channel.send(
                     f"ℹ️ 最大ターン数（{max_turns}回）に達したため議論を区切りました。続ける場合は追加指示や `!discuss` を入力してください。"
                 )
                 return
 
-            active_order = [a for a in order if not self.state.is_skipped(a.id)]
-            if not active_order:
-                return
             if next_target_id and next_target_id != current_agent.id:
                 current_agent = self.cfg.agents[next_target_id]
             else:
@@ -1002,16 +1010,36 @@ class AIOrchestratorBot(discord.Client):
             return
 
         mentioned = extract_mentioned_agents(content, self.cfg.agents)
+        disc_turns = detect_discussion_turns(content, self.cfg.max_turns)
         if mentioned:
-            self._launch_channel_task(
-                channel,
-                self._run_single_or_list(channel, mentioned, instruction=content, mode="discuss"),
-            )
+            active_mentioned = [a for a in mentioned if not self.state.is_skipped(a.id)]
+            if disc_turns is not None and len(active_mentioned) >= 2:
+                self._launch_channel_task(
+                    channel,
+                    self._run_discussion(
+                        channel,
+                        topic=content,
+                        max_turns=disc_turns,
+                        initial_agents=active_mentioned,
+                    ),
+                )
+            else:
+                self._launch_channel_task(
+                    channel,
+                    self._run_single_or_list(channel, mentioned, instruction=content, mode="discuss"),
+                )
             return
 
         if content.startswith(("!memo", "!note", "//", "!")):
             return
         if is_muse_only_message(content, self.cfg.agents):
+            return
+
+        if disc_turns is not None:
+            self._launch_channel_task(
+                channel,
+                self._run_discussion(channel, topic=content, max_turns=disc_turns),
+            )
             return
 
         mode_setting = self.cfg.auto_reply_without_mention
@@ -1226,23 +1254,44 @@ class AIOrchestratorBot(discord.Client):
                 await self._handle_lead_command(channel, quick_lead.id)
                 return
 
-        nl_lead = detect_tech_lead_change(content, self.cfg.agents)
-        if nl_lead is not None:
-            await self._handle_lead_command(channel, nl_lead.id)
-            return
-
         if content.startswith(("!memo", "!note", "//")):
             return
         if content.startswith("!") and not content.startswith(("!discuss", "!work", "!ask")):
             return
-        if not content.startswith(("!discuss", "!work", "!ask")) and is_muse_only_message(content, self.cfg.agents):
+
+        dispatch_content = content
+        if not content.startswith(("!discuss", "!work", "!ask")):
+            directives = extract_control_directives(content, self.cfg.agents)
+            notices: list[str] = []
+            if directives.tech_lead is not None:
+                self.state.set_tech_lead(channel_id, directives.tech_lead.id)
+                self._pending_lead_messages.pop(channel_id, None)
+                notices.append(
+                    f"✅ このチャンネルのテックリード担当を **{directives.tech_lead.name}** に設定しました！"
+                )
+            for ag in directives.skip_agents:
+                self.state.skip_agent(ag.id, reason="メッセージ指定によりスキップ")
+                notices.append(f"⏭️ **{ag.name}** をスキップ対象に設定しました（復帰: `!resume @{ag.id}`）。")
+            for ag in directives.resume_agents:
+                self.state.resume_agent(ag.id)
+                notices.append(f"✅ **{ag.name}** をスキップ解除して復帰しました！")
+
+            if notices:
+                await channel.send("\n".join(notices))
+                dispatch_content = directives.remaining_text
+                if not dispatch_content:
+                    return
+
+        if not dispatch_content.startswith(("!discuss", "!work", "!ask")) and is_muse_only_message(
+            dispatch_content, self.cfg.agents
+        ):
             return
 
         if self.cfg.require_tech_lead_in_new_channel and self._get_tech_lead_id(channel) is None:
-            await self._prompt_for_tech_lead(channel, pending_content=content)
+            await self._prompt_for_tech_lead(channel, pending_content=dispatch_content)
             return
 
-        await self._dispatch_user_message(channel, content)
+        await self._dispatch_user_message(channel, dispatch_content)
 
 
 def main() -> None:

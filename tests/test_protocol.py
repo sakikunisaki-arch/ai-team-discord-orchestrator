@@ -11,7 +11,9 @@ from orchestrator.guard import (
 from orchestrator.protocol import (
     ChatEntry,
     build_prompt,
+    detect_discussion_turns,
     detect_tech_lead_change,
+    extract_control_directives,
     extract_mentioned_agents,
     is_muse_only_message,
     match_single_agent_reply,
@@ -355,3 +357,23 @@ def test_quota_error_detection():
     assert is_quota_or_limit_error("利用枠の上限に達しました")
     assert not is_quota_or_limit_error("src/middleware/rateLimit.ts:42 を確認しました")
     assert not is_quota_or_limit_error("APIのクォータ設計について提案します")
+
+
+def test_multiline_directives_and_discussion_turns():
+    agents = _sample_agents()
+    msg = (
+        "まずは専用ランタイムを作成したいと考えました。\n"
+        "以降のテックリード担当もしばらく @Antigravity でお願いします。\n"
+        "また、しばらくのあいだ @codex は使用量を使い切っているため応答できません。\n\n"
+        "必要な機能はなにかを議論してください。\n"
+        "他に何が考えられるか、まずは10ターン議論してみてください。"
+    )
+    d = extract_control_directives(msg, agents)
+    assert d.tech_lead is not None and d.tech_lead.id == "antigravity"
+    assert [a.id for a in d.skip_agents] == ["codex"]
+    assert d.resume_agents == []
+    assert extract_mentioned_agents(d.remaining_text, agents) == []
+    assert "必要な機能" in d.remaining_text
+    assert detect_discussion_turns(d.remaining_text, default_turns=6) == 10
+    assert detect_discussion_turns("ここまでの議論の要約をして", default_turns=6) is None
+    assert detect_discussion_turns("設計を議論してください", default_turns=6) == 6
