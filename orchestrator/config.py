@@ -80,6 +80,7 @@ class AgentConfig:
 class ChannelSetting:
     code_access: bool | None = None
     repo: Path | None = None
+    tech_lead: str | None = None
 
 
 @dataclass
@@ -99,6 +100,7 @@ class OrchestratorConfig:
     default_repo: Path | None = None
     disallowed_broad_roots: list[Path] = field(default_factory=list)
     channel_settings: dict[int, ChannelSetting] = field(default_factory=dict)
+    require_tech_lead_in_new_channel: bool = True
     base_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent.parent)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
 
@@ -247,9 +249,11 @@ def load_config(
         ch_id = int(str(ch_key).strip())
         ch_ca = ch_spec.get("code_access")
         ch_repo_raw = str(ch_spec.get("repo", "") or "").strip()
+        ch_lead_raw = str(ch_spec.get("tech_lead", "") or "").strip().lower()
         channel_settings[ch_id] = ChannelSetting(
             code_access=bool(ch_ca) if ch_ca is not None else None,
             repo=Path(os.path.expanduser(ch_repo_raw)).resolve() if ch_repo_raw else None,
+            tech_lead=ch_lead_raw or None,
         )
 
     return OrchestratorConfig(
@@ -268,6 +272,7 @@ def load_config(
         default_repo=default_repo,
         disallowed_broad_roots=disallowed_broad_roots,
         channel_settings=channel_settings,
+        require_tech_lead_in_new_channel=bool(orch.get("require_tech_lead_in_new_channel", True)),
         base_dir=root.resolve(),
         agents=agents,
     )

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,9 +14,41 @@ from orchestrator.guard import ensure_guard_files, redact_sensitive_output
 
 log = logging.getLogger("ai-orchestrator.runners")
 
+QUOTA_ERROR_RE = re.compile(
+    r"(?:"
+    r"rate[\s_-]?limit(?:ed|\s+(?:exceeded|reached|error|hit))|"
+    r"usage[\s_-]?limit(?:\s+(?:exceeded|reached))?|"
+    r"quota[\s_-]+(?:exceeded|exhausted|limit|reached)|"
+    r"insufficient_quota|"
+    r"resource_exhausted|"
+    r"too many requests|"
+    r"\bhttp\s*429\b|\berror\s*429\b|"
+    r"hit your limit|"
+    r"you(?:'ve| have) reached (?:your )?(?:usage |rate )?limit|"
+    r"limit reached|"
+    r"out of (?:usage|credits|quota)|"
+    r"credit balance is too low|"
+    r"billing(?:\s+hard)?\s+limit|"
+    r"usage cap|"
+    r"capacity exhausted|"
+    r"利用枠(?:の)?上限|使用量(?:の)?上限|上限に達しました|クォータ(?:超過|上限)|残高不足|クレジット不足"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_quota_or_limit_error(text: str) -> bool:
+    if not text:
+        return False
+    return bool(QUOTA_ERROR_RE.search(text))
+
 
 class RunnerError(Exception):
     pass
+
+
+class RunnerQuotaError(RunnerError):
+    """Raised when an AI CLI cannot respond due to usage/rate/quota exhaustion."""
 
 
 class RunnerTimeoutError(RunnerError):
@@ -344,6 +377,12 @@ async def _run_agent_once(
             final_output = redact_sensitive_output(final_output)
 
         returncode = proc.returncode or 0
+        combined_diag = f"{stderr_text}\n{final_output}".strip()
+        if returncode != 0 and is_quota_or_limit_error(combined_diag):
+            snippet = (stderr_text or final_output)[:400]
+            raise RunnerQuotaError(f"{agent.name} の使用量上限/レート制限を検知しました: {snippet}")
+        if returncode == 0 and final_output and len(final_output) < 400 and is_quota_or_limit_error(final_output):
+            raise RunnerQuotaError(f"{agent.name} の使用量上限/レート制限を検知しました: {final_output}")
         if returncode != 0 and not final_output:
             detail = stderr_text[:600] if stderr_text else f"終了コード {returncode}"
             raise RunnerError(f"{agent.name} の実行に失敗しました:\n```\n{detail}\n```")

@@ -11,12 +11,15 @@ from orchestrator.guard import (
 from orchestrator.protocol import (
     ChatEntry,
     build_prompt,
+    detect_tech_lead_change,
     extract_mentioned_agents,
     is_muse_only_message,
+    match_single_agent_reply,
     parse_agent_response,
     split_discord_message,
 )
-from orchestrator.runners import build_cli_command, extract_agy_json_response
+from orchestrator.runners import build_cli_command, extract_agy_json_response, is_quota_or_limit_error
+from orchestrator.state import RuntimeState
 
 
 def _sample_agents() -> dict[str, AgentConfig]:
@@ -303,3 +306,52 @@ def test_extract_agy_json_response():
     resp_plain, status_plain = extract_agy_json_response("plain fallback text")
     assert resp_plain == "plain fallback text"
     assert status_plain is None
+
+
+def test_tech_lead_detection_and_prompt(tmp_path: Path):
+    agents = _sample_agents()
+    assert detect_tech_lead_change("テックリードを@claudeにして", agents).id == "claude"
+    assert detect_tech_lead_change("このチャンネルのテックリードはCodexにお願い", agents).id == "codex"
+    assert detect_tech_lead_change("テックリードをAntigravityに変更して", agents).id == "antigravity"
+    assert detect_tech_lead_change("tech lead: claude", agents).id == "claude"
+    assert detect_tech_lead_change("テックリードの役割って何？", agents) is None
+
+    assert match_single_agent_reply("Claude", agents).id == "claude"
+    assert match_single_agent_reply("@codex", agents).id == "codex"
+    assert match_single_agent_reply("クロードお願い", agents).id == "claude"
+
+    prompt = build_prompt(
+        agent=agents["claude"],
+        all_agents=agents,
+        history=[],
+        mode="discuss",
+        workspace_dir="/tmp/demo",
+        turn_index=1,
+        max_turns=4,
+        tech_lead_id="claude",
+        skipped_agent_ids={"codex"},
+    )
+    assert "このチャンネルのテックリード担当: Claude Code" in prompt
+    assert "【テックリード担当】" in prompt
+    assert "一時スキップ中" in prompt
+    assert "`@codex`" not in prompt.split("指定可能:")[1].split(")")[0]
+
+    state_file = tmp_path / "state.json"
+    st = RuntimeState(state_file)
+    st.set_tech_lead(12345, "claude")
+    st.skip_agent("codex", "利用枠上限")
+    st2 = RuntimeState(state_file)
+    assert st2.channel_tech_lead[12345] == "claude"
+    assert st2.is_skipped("codex")
+    assert st2.resume_agent("codex") is True
+    assert not st2.is_skipped("codex")
+
+
+def test_quota_error_detection():
+    assert is_quota_or_limit_error("You've hit your limit · resets 3am")
+    assert is_quota_or_limit_error("Error: HTTP 429 Too Many Requests")
+    assert is_quota_or_limit_error("RESOURCE_EXHAUSTED: quota exceeded")
+    assert is_quota_or_limit_error("insufficient_quota")
+    assert is_quota_or_limit_error("利用枠の上限に達しました")
+    assert not is_quota_or_limit_error("src/middleware/rateLimit.ts:42 を確認しました")
+    assert not is_quota_or_limit_error("APIのクォータ設計について提案します")

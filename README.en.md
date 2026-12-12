@@ -16,6 +16,7 @@ Using a single orchestrator bot plus per-agent Discord webhooks (and automatic m
 - **CLI-Enforced Read-Only Code Access (`!code on/off`)**: Never rely on prompt promises alone—discussion mode technically blocks writes, `git checkout`, and `.env` / private-key reads via CLI permission flags, OS sandboxing, and `PreToolUse` hooks, while still allowing non-destructive inspection (`git show <ref>:<path>`, `git diff`, `git log`).
 - **Clean Separation of Discuss vs. Work (`!work`)**: File edits and command execution are strictly isolated to explicit single-agent `!work @codex <task>` invocations, preventing concurrent file collisions.
 - **Per-Mode Model & Reasoning Effort Control**: Configure lighter models for discussion and stronger models for execution in `config.yaml`, or switch on the fly with `!model`.
+- **Flexible Tech Lead Assignment & Quota Auto-Skip**: Assign or rotate the per-channel Tech Lead anytime via `!lead @claude` or natural language, with an automatic prompt in newly added channels. Models that hit usage/rate limits are automatically skipped (or manually toggled via `!skip` / `!resume`) so the remaining team keeps working uninterrupted.
 - **Multi-Channel & Thread Support**: Automatically fetches each AI's avatar from your primary channel's webhooks and creates a reusable `AI-Team-Relay` webhook in any additional channel so every channel keeps the same names and avatars.
 - **Optional External Resident Bot Integration**: Supports async/polling Discord bots (`runner: "external_bot"`, e.g. for web research & meeting summaries) as first-class team members without blocking real-time turns.
 
@@ -117,6 +118,8 @@ uv run python bot.py
 | `@claude <question>` / `@all <question>` | Ask specific AI(s) directly |
 | `!work @codex <task>` | Run **one** specified AI in write-enabled execution mode and post a summary |
 | `!code` / `!code on` / `!code off` / `!code repo <abs-path>` | Toggle read-only repository code access and target repo per channel/thread |
+| `!lead` / `!lead @claude` / `!lead skip` | View or assign this channel's Tech Lead (also works via natural language; new channels prompt automatically) |
+| `!skip @codex` / `!resume @codex` / `!skip` | Manually skip or resume an AI to conserve quota (usage/rate-limit errors also trigger automatic skip) |
 | `!model` / `!model @claude discuss sonnet` / `!model @codex effort low` | Inspect or temporarily override models & reasoning effort (persist in `config.yaml`) |
 | `!workspace` / `!workspace <abs-path>` | View or change the working directory used by `!work` |
 | `!status` | Show code-access state, workspace, CLI detection, and active models |

@@ -29,12 +29,15 @@ orchestrator:
   disallowed_broad_roots:
     - "~/Desktop"
     - "~/Documents"
-  # チャンネル単位の個別設定（チャンネルIDごとに code_access と repo を固定可能）
+  # チャンネル単位の個別設定（チャンネルIDごとに code_access と repo と tech_lead を固定可能）
   # channel_settings:
   #   "123456789012345678":
   #     code_access: true
   #     repo: "/path/to/your-repo"
+  #     tech_lead: "claude"
   channel_settings: {}
+  # 新しいチャンネル（テックリード未設定）では最初のやり取り前にテックリード担当の指定を促す
+  require_tech_lead_in_new_channel: true
 
 # 非対話シェルで見落とされやすいPATHを自動補完（ワイルドカード可）
 extra_paths:

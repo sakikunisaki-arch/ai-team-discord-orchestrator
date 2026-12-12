@@ -10,6 +10,67 @@ NEXT_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 MENTION_RE = re.compile(r"@([A-Za-z0-9_\-\u3040-\u30ff\u4e00-\u9fff]+)")
+TECH_LEAD_KEYWORD_RE = re.compile(r"(?:テックリード|tech\s*lead|techlead)", re.IGNORECASE)
+TECH_LEAD_ACTION_RE = re.compile(
+    r"(?:にして|にする|お願い|変更|交代|任せ|担当|割り当て|割当|指名|決める|決定|で(?:いい|よい|OK|おねがい|進めて|いく)?|set|assign|change|[:：])",
+    re.IGNORECASE,
+)
+
+
+def _effective_role(member: AgentConfig, tech_lead_id: str | None) -> str:
+    base_role = member.role
+    if not tech_lead_id or tech_lead_id == "__none__":
+        return base_role
+    if member.id == tech_lead_id:
+        if "テックリード" in base_role:
+            return f"【テックリード担当】{base_role}"
+        return f"【テックリード担当】全体方針の整理・議論の進行・タスク統合を担当。加えて {base_role}"
+    cleaned = re.sub(r"を担当するテックリード", "を担当", base_role)
+    cleaned = re.sub(r"テックリード[・、\s]*", "", cleaned).strip()
+    return cleaned or base_role
+
+
+def detect_tech_lead_change(text: str, agents: dict[str, AgentConfig]) -> AgentConfig | None:
+    """Detect natural-language Tech Lead assignment (e.g. 'テックリードを@claudeにして')."""
+    if not text or not TECH_LEAD_KEYWORD_RE.search(text):
+        return None
+    if not TECH_LEAD_ACTION_RE.search(text):
+        return None
+
+    mentioned = extract_mentioned_agents(text, agents)
+    if len(mentioned) == 1:
+        return mentioned[0]
+    if len(mentioned) > 1:
+        return None
+
+    lower = text.lower()
+    matched: list[AgentConfig] = []
+    for agent in agents.values():
+        if not agent.enabled:
+            continue
+        candidates = [agent.id.lower(), agent.name.lower(), *(a.lower() for a in agent.aliases)]
+        if any(c and c in lower for c in candidates):
+            matched.append(agent)
+    return matched[0] if len(matched) == 1 else None
+
+
+def match_single_agent_reply(text: str, agents: dict[str, AgentConfig]) -> AgentConfig | None:
+    """Match a short reply selecting one agent (e.g. 'Claude', '@codex', 'Antigravityで')."""
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 60:
+        return None
+    mentioned = extract_mentioned_agents(cleaned, agents)
+    if len(mentioned) == 1:
+        return mentioned[0]
+    lower = cleaned.lower()
+    matched: list[AgentConfig] = []
+    for agent in agents.values():
+        if not agent.enabled:
+            continue
+        candidates = [agent.id.lower(), agent.name.lower(), *(a.lower() for a in agent.aliases)]
+        if any(c and c in lower for c in candidates):
+            matched.append(agent)
+    return matched[0] if len(matched) == 1 else None
 
 
 @dataclass
@@ -38,12 +99,17 @@ def build_prompt(
     extra_instruction: str = "",
     code_access: bool = False,
     user_display_name: str = "ユーザー",
+    tech_lead_id: str | None = None,
+    skipped_agent_ids: set[str] | None = None,
 ) -> str:
+    skipped = skipped_agent_ids or set()
     team_lines: list[str] = []
     handoff_targets: list[str] = []
     external_bots: list[AgentConfig] = []
     for member in all_agents.values():
-        if member.enabled:
+        if member.enabled and member.id in skipped:
+            status = "一時スキップ中（使用量上限または手動停止中・引き継ぎ不可）"
+        elif member.enabled:
             status = "常駐（リアルタイム自動応答）"
         elif member.runner == "external_bot":
             bot_label = "/".join(member.bot_names) if member.bot_names else "外部Bot"
@@ -52,8 +118,9 @@ def build_prompt(
         else:
             status = "手動合流（ユーザー経由で発言）"
         me_tag = " ← あなた" if member.id == agent.id else ""
-        team_lines.append(f"- {member.name} (`@{member.id}`): {member.role} [{status}]{me_tag}")
-        if member.enabled and member.id != agent.id:
+        eff_role = _effective_role(member, tech_lead_id)
+        team_lines.append(f"- {member.name} (`@{member.id}`): {eff_role} [{status}]{me_tag}")
+        if member.enabled and member.id != agent.id and member.id not in skipped:
             handoff_targets.append(f"`@{member.id}`")
 
     if mode == "work":
@@ -105,9 +172,16 @@ def build_prompt(
     transcript = "\n\n---\n\n".join(transcript_lines) if transcript_lines else "（まだ会話履歴はありません）"
 
     workspace_label = workspace_dir if (mode == "work" or code_access) else "（コード参照 OFF）"
+    my_role = _effective_role(agent, tech_lead_id)
+    lead_name = (
+        all_agents[tech_lead_id].name
+        if tech_lead_id and tech_lead_id in all_agents
+        else "未指定"
+    )
     sections = [
         f"あなたは複数のAIと人間（{user_display_name}）が協業するDiscord会議室のメンバー「{agent.name}」です。",
-        f"役割: {agent.role}",
+        f"役割: {my_role}",
+        f"このチャンネルのテックリード担当: {lead_name}",
         f"対象リポジトリ / ワークスペース: {workspace_label}",
         "",
         "## チームメンバー",
